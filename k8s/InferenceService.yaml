@@ -1,33 +1,69 @@
 apiVersion: serving.kserve.io/v1beta1
 kind: InferenceService
 metadata:
-  name: huggingface-gemma2
+  name: qwen3-dgm-arca
   namespace: kserve-test
+  annotations:
+    # Knative marca la revisión como fallida si no está lista en 10 min (por defecto).
+    # En CPU la descarga + carga del modelo puede tardar más: damos 30 min.
+    serving.knative.dev/progress-deadline: "1800s"
 spec:
   predictor:
+    # Una sola réplica fija: sin scale-to-zero (evita arranques en frío de varios minutos).
+    minReplicas: 1
+    maxReplicas: 1
     model:
       modelFormat:
         name: huggingface
+      # El runtime del clúster usa kserve/huggingfaceserver v0.14.0-rc0 (transformers < 4.51),
+      # que no reconoce la arquitectura qwen3. v0.21.0 trae transformers >= 5.5.3.
+      image: index.docker.io/kserve/huggingfaceserver:v0.21.0
       args:
-        - --model_name=gemma2
-        - --model_id=google/gemma-1.1-2b-it
+        - --model_name=qwen3-dgm-arca
+        - --model_id=tgarviagallego/qwen3-0.6b-dgm-arca-merged
         - --backend=huggingface
-        - --dtype=bfloat16
+        # float16 no está implementado en CPU para addmm; bfloat16 depende del nodo.
+        - --dtype=float32
+        # Acota la caché KV (Qwen3 admite 40960 tokens de contexto).
+        - --max_model_len=2048
       env:
         - name: HF_HOME
           value: /tmp/hf_cache
+        # El descargador hf-xet (Rust, TLS con aws-lc) da segfault en estos nodos al
+        # inicializar la entropía (jent_entropy_init). Se fuerza la descarga HTTP clásica.
+        - name: HF_HUB_DISABLE_XET
+          value: "1"
         - name: HF_TOKEN
           valueFrom:
             secretKeyRef:
               name: hf-secret
               key: hf_api_token
-              optional: false
+              optional: true
       resources:
+        # ~0.6B params en float32 ≈ 2.4 GB de pesos + caché KV (~0.5 GB a 2048 tokens)
+        # + runtime Python/PyTorch. 8Gi deja margen frente a OOMKilled.
+        # requests == limits: en Autopilot se factura por requests y evita sobrecompromiso.
         requests:
           cpu: "4"
-          memory: "16Gi"
+          memory: "8Gi"
           ephemeral-storage: "8Gi"
         limits:
           cpu: "4"
-          memory: "16Gi"
+          memory: "8Gi"
           ephemeral-storage: "8Gi"
+      # Arranque lento en CPU: hasta 15 min (90 x 10 s) antes de que Kubernetes lo dé por fallido.
+      startupProbe:
+        httpGet:
+          path: /v1/models/qwen3-dgm-arca
+          port: 8080
+        periodSeconds: 10
+        timeoutSeconds: 5
+        failureThreshold: 90
+      # Una vez arrancado: solo recibe tráfico si el modelo responde como cargado.
+      readinessProbe:
+        httpGet:
+          path: /v1/models/qwen3-dgm-arca
+          port: 8080
+        periodSeconds: 10
+        timeoutSeconds: 5
+        failureThreshold: 3
