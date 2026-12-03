@@ -29,6 +29,10 @@ spec:
       env:
         - name: HF_HOME
           value: /tmp/hf_cache
+        # El descargador hf-xet (Rust, TLS con aws-lc) da segfault en estos nodos al
+        # inicializar la entropía (jent_entropy_init). Se fuerza la descarga HTTP clásica.
+        - name: HF_HUB_DISABLE_XET
+          value: "1"
         - name: HF_TOKEN
           valueFrom:
             secretKeyRef:

@@ -161,4 +161,16 @@ Tras instalar KServe en el clúster se relanzó la run `47063625314` (intento 2)
 
 Alternativa descartada: actualizar el `ClusterServingRuntime` de todo el clúster. Afectaría a otros despliegues y es trabajo de infraestructura; fijar la imagen en nuestro manifiesto deja el cambio versionado en el repo y acotado a nuestro servicio.
 
+## 2026-12-03 — Quinto intento: imagen v0.21.0, segfault al descargar el modelo
+
+**Avance:** con la imagen nueva (digest `sha256:239cde26…`) desaparece el `KeyError: 'qwen3'`. Los logs llegan a `Loading generative model ... in torch.float32` y `Decoder-only model detected`.
+
+**Nuevo fallo:** el contenedor termina con `Segfault` (`Reason: Error`, no `OOMKilled`, así que no es falta de memoria) justo al empezar a descargar el modelo de Hugging Face. La traza pasa por `xet_client` → `reqwest` → `rustls` → `aws_lc ... jent_entropy_init`. Es el cliente **hf-xet**, el descargador en Rust que `huggingface_hub` usa por defecto en las versiones recientes: falla al inicializar la fuente de entropía de su librería TLS (aws-lc) en este entorno de nodo.
+
+**Solución aplicada:** variable de entorno `HF_HUB_DISABLE_XET=1` en el contenedor, para que `huggingface_hub` use la descarga HTTP clásica y no pase por ese código.
+
+**Plan B si persiste:**
+- que KServe descargue el modelo con su `storage-initializer` (`storageUri: hf://tgarviagallego/qwen3-0.6b-dgm-arca-merged`) y el servidor lo cargue desde disco;
+- o probar otro tag de imagen.
+
 <!-- Siguientes entradas: añadir debajo con fecha -->
