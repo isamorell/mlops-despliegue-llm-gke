@@ -13,7 +13,7 @@
 set -euo pipefail
 
 : "${INFERENCE_URL:?Define INFERENCE_URL, por ejemplo http://localhost:8080}"
-MODEL_NAME="${MODEL_NAME:-dgm-arca-sft}"
+MODEL_NAME="${MODEL_NAME:-qwen3-dgm-arca}"
 API_PATH="${API_PATH:-/openai/v1/chat/completions}"
 MAX_TOKENS="${MAX_TOKENS:-256}"
 

@@ -67,7 +67,7 @@ def detect_path(base_url, host, model, timeout):
     sys.exit("Ninguna ruta de chat/completions responde. Revisa la URL y el nombre del modelo.")
 
 
-def one_request(url, host, model, prompt, max_tokens, temperature, timeout):
+def one_request(url, host, model, prompt, max_tokens, temperature, timeout, no_thinking=False):
     """Hace una peticion en streaming y devuelve sus metricas."""
     body = {
         "model": model,
@@ -77,6 +77,9 @@ def one_request(url, host, model, prompt, max_tokens, temperature, timeout):
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if no_thinking:
+        # Qwen3 genera un bloque de razonamiento por defecto; esto lo desactiva en la plantilla
+        body["chat_template_kwargs"] = {"enable_thinking": False}
     start = time.perf_counter()
     first_token = None
     chunks = 0
@@ -153,7 +156,8 @@ def run_phase(name, jobs, concurrency, args, url):
     def work(job):
         pid, prompt = job
         res = one_request(
-            url, args.host, args.model, prompt, args.max_tokens, args.temperature, args.timeout
+            url, args.host, args.model, prompt, args.max_tokens, args.temperature, args.timeout,
+            args.no_thinking,
         )
         res["prompt_id"] = pid
         return res
@@ -199,13 +203,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("--url", required=True, help="URL base, por ejemplo http://localhost:8080")
     parser.add_argument("--host", default=None, help="Cabecera Host (hostname del InferenceService si se pasa por Istio)")
-    parser.add_argument("--model", default="dgm-arca-sft", help="Valor de --model_name del InferenceService")
+    parser.add_argument("--model", default="qwen3-dgm-arca", help="Valor de --model_name del InferenceService")
     parser.add_argument("--path", default=None, help="Ruta de la API; si no se da se autodetecta")
     parser.add_argument("--prompts", default=str(Path(__file__).with_name("prompts.json")))
     parser.add_argument("--runs", type=int, default=3, help="Repeticiones de cada prompt en cada fase")
     parser.add_argument("--concurrency", type=int, default=1, help="Peticiones simultaneas en la fase de carga")
     parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--temperature", type=float, default=0.2)
+    parser.add_argument("--no-thinking", action="store_true",
+                        help="Desactiva el bloque de razonamiento de Qwen3 (enable_thinking=false)")
     parser.add_argument("--timeout", type=float, default=600, help="Timeout por peticion en segundos")
     parser.add_argument("--warmup", type=int, default=1, help="Peticiones de calentamiento que no cuentan")
     parser.add_argument("--output", default="benchmark_results.json", help="Fichero JSON de salida")
@@ -224,7 +230,7 @@ def main():
         print(f"\nCalentamiento ({args.warmup} peticion/es)...")
         for _ in range(args.warmup):
             one_request(url, args.host, args.model, prompts[0]["prompt"],
-                        args.max_tokens, args.temperature, args.timeout)
+                        args.max_tokens, args.temperature, args.timeout, args.no_thinking)
 
     jobs = [(p["id"], p["prompt"]) for _ in range(args.runs) for p in prompts]
 

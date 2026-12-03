@@ -23,7 +23,7 @@ KServe (`huggingfaceserver`, `--backend=huggingface`) on a GKE cluster that has 
 
 ## 1. Model
 
-- Merged model on the Hugging Face Hub: TODO (`https://huggingface.co/<user>/<merged-repo>`)
+- Merged model on the Hugging Face Hub: <https://huggingface.co/tgarviagallego/qwen3-0.6b-dgm-arca-merged>
 - LoRA adapter it comes from: <https://huggingface.co/raquelfes11/dgm-arca-sft-lora>
 - Base model: `Qwen/Qwen3-0.6B`
 - Fine-tuning: supervised fine-tuning (SFT) with LoRA, rank 16, alpha 32, dropout 0.05, applied to
@@ -72,7 +72,7 @@ TODO: response showing the behaviour of the fine-tuned model
 Command:
 
 ```bash
-python3 scripts/benchmark.py --url <URL> --host <HOSTNAME> --model <MODEL_NAME> --runs 5 --concurrency 2
+python3 scripts/benchmark.py --url <URL> --host <HOSTNAME> --model qwen3-dgm-arca --runs 5 --concurrency 2
 ```
 
 The script sends five Spanish prompts from `scripts/prompts.json` (dose by weight, infusion rate, dilution,
