@@ -15,6 +15,9 @@ spec:
     model:
       modelFormat:
         name: huggingface
+      # El runtime del clúster usa kserve/huggingfaceserver v0.14.0-rc0 (transformers < 4.51),
+      # que no reconoce la arquitectura qwen3. v0.21.0 trae transformers >= 5.5.3.
+      image: index.docker.io/kserve/huggingfaceserver:v0.21.0
       args:
         - --model_name=qwen3-dgm-arca
         - --model_id=tgarviagallego/qwen3-0.6b-dgm-arca-merged

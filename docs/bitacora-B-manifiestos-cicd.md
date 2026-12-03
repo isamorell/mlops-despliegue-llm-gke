@@ -96,4 +96,69 @@ Registro de lo que se hace en la parte B (manifiestos de Kubernetes y workflow d
 - Como secreto de GitHub Actions se guarda cifrado, no se puede ver en la interfaz y en los logs aparece como `***`. Solo lo usa el workflow, y en el clúster solo el pod para descargar el modelo.
 - Quien tenga permisos de escritura en el repo podría modificar el workflow para sacarlo. Por eso se usa un **token fine-grained de solo lectura**, limitado al repo del modelo (mínimo privilegio).
 
+## 2026-12-03 — Primera ejecución del workflow (commit `fdf7b2d`)
+
+**Resultado:** ❌ fallo en el paso *Authenticate with Google Cloud* (run `47061871712`). Los pasos siguientes no llegaron a ejecutarse.
+
+**Error** (anotación del job):
+> google-github-actions/auth failed with: the GitHub Action workflow must specify exactly one of "workload_identity_provider" or "credentials_json"! If you are specifying input values via GitHub secrets, ensure the secret is being injected into the environment.
+
+**Diagnóstico:** `credentials_json: ${{ secrets.GCP_SA_KEY }}` llega vacío, es decir, el secreto `GCP_SA_KEY` no está dado de alta en el repo. Las ejecuciones de `first commit` y `fase 1` fallaron exactamente igual, así que el problema no viene de los cambios de la fase 2: es configuración del repo.
+
+**Solución:** dar de alta en *Settings → Secrets and variables → Actions* los secretos `GCP_SA_KEY` (el JSON completo de la service account), `GKE_CLUSTER` y `GKE_REGION`, y relanzar con *Run workflow* (`workflow_dispatch`).
+
+**Aviso menor:** GitHub avisa de que `actions/checkout@v4` usa Node.js 20, que está obsoleto. No bloquea nada.
+
+## 2026-12-03 — Segundo intento tras dar de alta los secretos
+
+- **Run `47062633597`** (push del commit `a845cd8` de Isabel) y **re-run de `47061871712`** (08:00–08:01 UTC): ❌ el mismo error en *Authenticate with Google Cloud*. `secrets.GCP_SA_KEY` sigue llegando vacío al workflow.
+- **El commit `a845cd8` cambia el workflow:** nuevo nombre ("Deploy InferenceService to GKE"), una variable `PROJECT_ID` leída de `secrets.GCP_PROJECT_ID` (todavía no la usa ningún paso) y `actions/checkout` de `@v4` a `@v3`. Ninguno de los cambios afecta al error.
+- **Causas posibles a comprobar:**
+  1. Los runs se lanzaron antes de guardar el secreto. Solución: relanzar.
+  2. El nombre no coincide exactamente con `GCP_SA_KEY` (mayúsculas, espacios u otro nombre).
+  3. Se guardó en *Environments* o en la pestaña *Variables* en lugar de *Repository secrets*.
+
+## 2026-12-03 — Tercer intento (run `47063625314`, `workflow_dispatch` sobre `a845cd8`)
+
+- ✅ Ya pasan *Authenticate with Google Cloud*, *setup-gcloud*, *Get GKE credentials* y *Create namespace and HF secret*: los secretos llegan bien al workflow.
+- ❌ Falla *Deploy InferenceService* (`kubectl apply -f k8s/InferenceService.yaml`, exit code 1). Como el job falló antes de la espera, *Wait for READY=True* no llegó a ejecutarse.
+- **Causa** (log del paso):
+  > error: resource mapping not found for name: "qwen3-dgm-arca" namespace: "kserve-test" from "k8s/InferenceService.yaml": no matches for kind "InferenceService" in version "serving.kserve.io/v1beta1" — ensure CRDs are installed first
+
+  En *Diagnostics on failure* sale además: `the server doesn't have a resource type "isvc"`.
+- **Diagnóstico:** el clúster al que apuntan `GKE_CLUSTER`/`GKE_REGION` es accesible (se crean el namespace y el Secret), pero **no tiene KServe instalado**: no existe el CRD `InferenceService`. Es un problema de infraestructura, no del manifiesto. El manifiesto ni siquiera llega a validarse.
+- **Opciones:**
+  1. Si el secreto apunta a un clúster equivocado, cambiarlo por el de la práctica, que sí tenía KServe (si no se desmontó al terminarla).
+  2. Instalar KServe en este clúster. Hay dos modos:
+     - **Serverless:** cert-manager + Istio + Knative + KServe, igual que el repo de referencia.
+     - **RawDeployment:** solo cert-manager + KServe; KServe crea Deployments y Services normales de Kubernetes. Es más ligero y no tiene las limitaciones de Knative sobre probes y timeouts.
+
+## 2026-12-03 — Cuarto intento: KServe instalado, el pod entra en `CrashLoopBackOff`
+
+Tras instalar KServe en el clúster se relanzó la run `47063625314` (intento 2). `kubectl apply` ya funciona, pero *Wait for READY=True* se queda esperando.
+
+**Estado** (`kubectl get isvc,pods` / `describe` / `logs`, a los 19 min):
+- `isvc qwen3-dgm-arca`: `READY=False`. El pod está `0/2 CrashLoopBackOff` con 7 reinicios.
+- Eventos, en orden:
+  1. `FailedScheduling` (Insufficient cpu/memory): Autopilot no tenía un nodo libre y creó uno (`nap-...`).
+  2. Descarga de la imagen `kserve/huggingfaceserver` (~5 GB).
+  3. El contenedor arranca y muere una y otra vez.
+  4. `Startup probe failed ... connection refused`, porque el servidor muere antes de abrir el puerto 8080.
+- Hay un `queue-proxy` en el pod, lo que confirma que KServe está en modo Serverless (Knative). Knative aceptó la `startupProbe`.
+
+**Error en los logs del `kserve-container`:**
+> ValueError: The checkpoint you are trying to load has model type `qwen3` but Transformers does not recognize this architecture. [...] KeyError: 'qwen3'
+
+(El aviso `libcuda.so.1` de vLLM es inofensivo: en un nodo sin GPU vLLM no se carga y se usa el backend huggingface.)
+
+**Causa raíz:** el digest de la imagen del runtime (`sha256:8131567a…`) corresponde, según Docker Hub, a **`kserve/huggingfaceserver:v0.14.0-rc0`**. Esa versión lleva transformers < 4.51.0, y Qwen3 solo se reconoce a partir de la 4.51.0. Es el riesgo de compatibilidad de versiones previsto en la fase 2, pero más grave de lo esperado: no es que el config sea de transformers v5, es que la versión instalada ni siquiera conoce la arquitectura.
+
+**Solución:** fijar en el `InferenceService` la imagen `index.docker.io/kserve/huggingfaceserver:v0.21.0` (campo `image` del contenedor del predictor, que sustituye a la imagen del runtime). Se eligió la v0.21.0 porque:
+- es la última versión estable (la v0.22.0 sigue en rc);
+- su `pyproject.toml` exige `transformers>=5.5.3`, así que lee el `config.json` guardado con transformers 5.25.1 (`rope_parameters`, `extra_special_tokens` como lista) sin necesidad de parchearlo;
+- su `__main__.py` acepta `--max_model_len` también con `--backend=huggingface` (`--max_length` es un alias obsoleto), lo que cierra el riesgo 2;
+- admite `--dtype=float32`.
+
+Alternativa descartada: actualizar el `ClusterServingRuntime` de todo el clúster. Afectaría a otros despliegues y es trabajo de infraestructura; fijar la imagen en nuestro manifiesto deja el cambio versionado en el repo y acotado a nuestro servicio.
+
 <!-- Siguientes entradas: añadir debajo con fecha -->
