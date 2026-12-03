@@ -1,6 +1,10 @@
 # Deploying a Fine-Tuned Qwen3-0.6B (LoRA) on GKE with KServe, CPU-Only
 *Proyecto final de Ingeniería de Modelos, Máster en Inteligencia Artificial (ICAI), curso 2026-2027*
 
+# Authors
+
+- **Names:** Raquel Fernández, Matteo Ferrari, Teresa X. Garvía and Isabel V. Morell
+
 ## Phase 1: Model Preparation on Hugging Face Hub
 
 **Published model:** [tgarviagallego/qwen3-0.6b-dgm-arca-merged](https://huggingface.co/tgarviagallego/qwen3-0.6b-dgm-arca-merged)
@@ -11,9 +15,121 @@ We start from [Qwen/Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) as the b
 
 Since the `kserve-huggingfaceserver` runtime with `--backend=huggingface` requires the full model weights, the adapter was merged into the base model using `merge_and_unload()` (script in `scripts/fusion_model_adapter.py`). After checking it with a local test generation, we published it to the repository linked above, which contains the merged weights in bfloat16 (`model.safetensors`, ~1.2 GB) and the tokenizer (`tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`).
 
-# Authors
+## Phase 3: Deployment and Troubleshooting on GKE
 
-- **Names:** Raquel Fernández, Matteo Ferrari, Teresa X. Garvía and Isabel V. Morell
+### Deployment configuration
+
+For the deployment phase, we adapted the `deploy.yml` workflow from our previous MLOps project to deploy our fine-tuned model on Google Kubernetes Engine (GKE) using KServe.
+
+The main modification was:
+- **Deployment monitoring:** We extended the GitHub Actions workflow to monitor the deployment lifecycle and wait until the `InferenceService` becomes ready, rather than considering the deployment successful immediately after applying the Kubernetes manifests.
+
+Before running the workflow, we created the GKE cluster and configured the following five GitHub repository secrets:
+
+| Secret | Description |
+|---|---|
+| `GCP_PROJECT_ID` | Google Cloud project ID |
+| `GKE_CLUSTER` | Name of the GKE cluster |
+| `GKE_REGION` | Region where the cluster is deployed |
+| `GCP_SA_KEY` | Google Cloud service account credentials |
+| `HF_TOKEN` | Hugging Face access token |
+
+Since our model repository is public, the Hugging Face token only requires read permissions.
+
+### Troubleshooting
+
+The first workflow run stayed in the `Wait for READY` step for ~20 minutes. Inspecting
+the resources showed that the predictor pod was in `CrashLoopBackOff`, so the deployment
+was failing rather than starting slowly.
+
+#### Commands used
+
+**1. Check the overall state of the deployment**
+
+```bash
+kubectl get isvc,pods -n kserve-test
+```
+
+Lists the KServe `InferenceService` (`isvc`) and its pods in the `kserve-test` namespace.
+We look for `READY True` on the `isvc` and `2/2` containers ready with `0` restarts on the
+pod (the two containers are the model server and Knative's `queue-proxy`). A pod in
+`CrashLoopBackOff` or with a growing `RESTARTS` count means the container keeps failing.
+
+**2. Read the logs of the crashed container**
+
+```bash
+kubectl logs -n kserve-test <pod-name> -c kserve-container --previous --tail=50
+```
+
+Prints the last 50 log lines of the model-serving container (`-c kserve-container`).
+`--previous` shows the logs of the *previous* run, which is needed when the container
+has just restarted and the current logs are almost empty. Using the pod name instead of a
+label selector avoids mixing logs from different revisions.
+
+**3. Find out why the container terminated**
+
+```bash
+kubectl describe pod <pod-name> -n kserve-test | grep -A8 "Last State"
+```
+
+Shows the termination reason and exit code of the last run. `Reason: OOMKilled` (exit code
+137) means the container exceeded its memory limit; `Reason: Error` means the program
+itself failed, and the cause is in the logs.
+
+**4. Check which image the pod is really running**
+
+```bash
+kubectl get pod <pod-name> -n kserve-test \
+  -o jsonpath='{.spec.containers[?(@.name=="kserve-container")].image}'
+```
+
+Prints the image (and digest) used by the model container. It confirms that the image
+override in `InferenceService.yaml` was applied instead of the default one.
+
+**5. Remove the failed deployment before re-applying**
+
+```bash
+kubectl delete isvc qwen3-dgm-arca -n kserve-test
+```
+
+Deletes the `InferenceService` and, with it, the broken revision and its pods. Otherwise
+the old revision keeps crashing and holding resources while the new one is created.
+
+#### Issue 1: Transformers version too old for Qwen3
+
+The logs showed `KeyError: 'qwen3'` ("Transformers does not recognize this architecture").
+The default `huggingfaceserver` image bundled in KServe v0.14.0-rc0 ships a `transformers`
+version older than 4.51, the first one that supports Qwen3. We overrode the image in
+`InferenceService.yaml`:
+
+```yaml
+spec:
+  predictor:
+    model:
+      image: kserve/huggingfaceserver:<TAG>
+```
+
+`spec.predictor.model.image` replaces the image defined in the `ClusterServingRuntime`.
+
+#### Issue 2: Segmentation fault in the Hugging Face Xet downloader
+
+With the new image, the server got past model detection but crashed with
+`Segfault encountered` (`xet_client` / `aws_lc` in the stack trace) while downloading the
+weights. The termination reason was `Error`, not `OOMKilled`, so memory was not the cause.
+We set the following environment variable in the container:
+
+```yaml
+env:
+  - name: HF_HUB_DISABLE_XET
+    value: "1"
+```
+
+This makes `huggingface_hub` skip the Rust-based Xet client and use the standard HTTP
+download path.
+
+#### Result
+After applying these changes, the model download and initialization completed successfully, allowing the KServe deployment workflow to finish:
+![GKE deployment](images/workflow-successful.png)
 
 # License
 
