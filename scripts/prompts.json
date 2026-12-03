@@ -1,0 +1,32 @@
+[
+  {
+    "id": "dose_by_weight",
+    "type": "calculation",
+    "prompt": "Se ha prescrito 10 mg/kg de un fármaco a un paciente de 70 kg. La ampolla disponible contiene 500 mg en 5 mL. ¿Cuántos mg hay que administrar y cuántos mL hay que cargar?",
+    "reference": "700 mg, 7 mL"
+  },
+  {
+    "id": "infusion_rate",
+    "type": "calculation",
+    "prompt": "Tengo que pasar 500 mL de suero fisiológico en 4 horas con una bomba de perfusión. ¿A qué velocidad en mL/h debo programarla?",
+    "reference": "125 mL/h"
+  },
+  {
+    "id": "dilution",
+    "type": "calculation",
+    "prompt": "Se disuelve 1 g de un antibiótico en 100 mL de suero glucosado. ¿Cuál es la concentración final en mg/mL?",
+    "reference": "10 mg/mL"
+  },
+  {
+    "id": "drip_rate",
+    "type": "calculation",
+    "prompt": "Debo administrar 1000 mL de suero en 8 horas con un equipo de macrogoteo de 20 gotas por mL. ¿Cuántas gotas por minuto tengo que ajustar?",
+    "reference": "aprox. 42 gotas/min"
+  },
+  {
+    "id": "no_calculation",
+    "type": "conceptual",
+    "prompt": "¿Cuáles son los cinco correctos de la administración segura de medicamentos?",
+    "reference": "paciente, medicamento, dosis, via y hora correctos"
+  }
+]
