@@ -1,4 +1,4 @@
-name: Deploy to GKE
+name: Deploy InferenceService to GKE
 
 on:
   push:
@@ -10,6 +10,7 @@ on:
   workflow_dispatch: {}
 
 env:
+  PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
   GKE_CLUSTER: ${{ secrets.GKE_CLUSTER }}
   GKE_REGION: ${{ secrets.GKE_REGION }}
   NAMESPACE: kserve-test
@@ -20,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v3
 
     - name: Authenticate with Google Cloud
       uses: google-github-actions/auth@v3
