@@ -15,6 +15,49 @@ We start from [Qwen/Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) as the b
 
 Since the `kserve-huggingfaceserver` runtime with `--backend=huggingface` requires the full model weights, the adapter was merged into the base model using `merge_and_unload()` (script in `scripts/fusion_model_adapter.py`). After checking it with a local test generation, we published it to the repository linked above, which contains the merged weights in bfloat16 (`model.safetensors`, ~1.2 GB) and the tokenizer (`tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`).
 
+## Phase 2: Kubernetes Manifests and CI/CD
+
+We started from the CPU template of the reference repository (`k8s/InferenceService.yaml`, serving `google/gemma-1.1-2b-it`) and adapted it to our model and to CPU-only nodes on GKE Autopilot. The cluster runs KServe in Serverless mode (Knative + Istio), which affects the startup timeouts and the probes.
+
+### `k8s/InferenceService.yaml`
+
+| Parameter | Template | Final value | Reason |
+|---|---|---|---|
+| Name / `--model_name` | `huggingface-gemma2` / `gemma2` | `qwen3-dgm-arca` | Our model |
+| `--model_id` | `google/gemma-1.1-2b-it` | `tgarviagallego/qwen3-0.6b-dgm-arca-merged` | Merged model from Phase 1 |
+| `--backend` | `huggingface` | `huggingface` | Kept, as required |
+| `--dtype` | `bfloat16` | `float32` | `float16` fails on CPU (`addmm_impl_cpu_ not implemented for 'Half'`) and `bfloat16` support depends on the node's CPU, which Autopilot does not let us choose |
+| `--max_model_len` | — | `2048` | Bounds the KV cache: 28 layers × 2 (K, V) × 8 KV heads × 128 × 4 B ≈ 224 KiB per token, so ~0.45 GiB at 2048 tokens |
+| CPU (request / limit) | 4 / 4 | 4 / 4 | Kept |
+| Memory (request / limit) | 16Gi / 16Gi | 8Gi / 8Gi | Weights in fp32 ≈ 2.4 GB + KV cache ≈ 0.45 GB + Python/PyTorch runtime ≈ 2-3 GB, so ~5-6 GB with margin against `OOMKilled`. 16Gi was sized for a 2B model |
+| `minReplicas` / `maxReplicas` | — | 1 / 1 | No scale-to-zero: every cold start on CPU takes minutes |
+| `serving.knative.dev/progress-deadline` | — | `1800s` | Knative marks a revision as failed if it is not ready in 600 s by default; downloading and loading the model on CPU can take longer |
+| `startupProbe` | — | `GET /v1/models/qwen3-dgm-arca` on 8080, every 10 s, 90 failures (15 min) | Prevents premature restarts (`CrashLoopBackOff`) while the model loads |
+| `readinessProbe` | — | Same endpoint, every 10 s, 3 failures | Traffic only reaches the pod once the model is loaded (KServe returns 503 until then) |
+| `image` | runtime default | `kserve/huggingfaceserver:v0.21.0` | Added in Phase 3 (Issue 1) |
+| `HF_HUB_DISABLE_XET` | — | `"1"` | Added in Phase 3 (Issue 2) |
+
+No `nvidia.com/gpu` requests or limits remain. We also deleted `k8s/InferenceServiceVLLM.yaml`, the GPU variant of the template (NVIDIA L4 node selector), so the repository contains only CPU manifests.
+
+### Hugging Face token and `k8s/Secret.yaml`
+
+The model repository is public, so the token is not strictly needed. We kept the secret mechanism anyway, because it is the secure way to access the model, keeps the deployment working if the repository becomes private, and gives higher download rate limits than anonymous access.
+
+- `k8s/Secret.yaml` defines the `hf-secret` Secret with the placeholder `<HF_TOKEN_PLACEHOLDER>`. It is a template for manual deployments and the real token is never committed.
+- The workflow creates the same Secret from the `HF_TOKEN` repository secret, which GitHub stores encrypted and masks as `***` in the logs.
+- The `HF_TOKEN` variable in the container references the Secret with `optional: true`, so the pod still starts (with anonymous download) if the token is missing.
+- The token is a fine-grained, read-only token limited to the model repository, so a leak would only allow downloading the model.
+
+### `.github/workflows/deploy.yml`
+
+Changes from the reference workflow:
+
+- **Safer secret handling:** the reference workflow wrote the token inside a heredoc in the script. We pass it through an environment variable to `kubectl create secret generic --from-literal ... --dry-run=client -o yaml | kubectl apply -f -`, which is also idempotent.
+- **Separate steps:** credentials → namespace and Secret → `kubectl apply` → wait, so a failure points to a single step.
+- **Wait for `READY=True`:** `kubectl wait --for=condition=Ready inferenceservice/qwen3-dgm-arca --timeout=30m` followed by `kubectl get isvc`, so the run only succeeds when the model is actually serving and the evidence stays in the Actions log.
+- **Diagnostics on failure:** a step with `if: failure()` prints `kubectl get isvc,pods`, `describe` of the InferenceService and the pods, the last 200 lines of the `kserve-container` logs and the namespace events.
+- **Triggers:** pushes to `main` only deploy when `k8s/**` or the workflow change, so README or script commits do not redeploy. `workflow_dispatch` allows launching it manually.
+
 ## Phase 3: Deployment and Troubleshooting on GKE
 
 ### Deployment configuration
