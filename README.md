@@ -237,6 +237,8 @@ The script sends the five prompts of `scripts/prompts.json` (dose by weight, inf
 
 The server did not return `usage` in the stream, so the token counts are the number of streamed chunks and are approximate. The drip-rate and conceptual prompts sometimes reached the 512-token limit because the `<think>` block started looping.
 
+The single non-streaming request of the inference test generated 256 tokens in 43 s (~6 tok/s), about twice the ~2.9 tok/s measured here with streaming. It is one sample, so we cannot confirm it, but streaming may add overhead on CPU.
+
 ### Resource usage
 
 Measured with `kubectl top pod --containers`, sampled every ~11 s during the whole run, and in a Google Cloud Monitoring dashboard (container `kserve-container`). The benchmark ran from 11:19 to 11:47 (UTC+1): sequential until 11:33, then concurrent.
