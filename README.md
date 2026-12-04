@@ -4,6 +4,7 @@
 # Authors
 
 - **Names:** Raquel Fernández, Matteo Ferrari, Teresa X. Garvía and Isabel V. Morell
+- **GitHub link**: https://github.com/isamorell/mlops-despliegue-llm-gke
 
 ## Phase 1: Model Preparation on Hugging Face Hub
 
