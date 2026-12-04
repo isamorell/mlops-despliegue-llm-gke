@@ -173,4 +173,44 @@ Alternativa descartada: actualizar el `ClusterServingRuntime` de todo el clúste
 - que KServe descargue el modelo con su `storage-initializer` (`storageUri: hf://tgarviagallego/qwen3-0.6b-dgm-arca-merged`) y el servidor lo cargue desde disco;
 - o probar otro tag de imagen.
 
+## 2026-12-03 — Despliegue final: `READY=True` ✅
+
+**Ejecución:** push del commit `f267e34` (`HF_HUB_DISABLE_XET=1`), después de que una compañera borrara el `isvc` anterior (`kubectl delete isvc qwen3-dgm-arca -n kserve-test`) para partir sin las revisiones que fallaban. El workflow terminó con éxito en todos los pasos, *Wait for READY=True* incluido (captura en `images/workflow-successful.png`).
+
+**Resultado:**
+```text
+NAME             URL                                                        READY   ...   LATESTREADYREVISION
+qwen3-dgm-arca   http://qwen3-dgm-arca.kserve-test.35.239.43.242.sslip.io   True    ...   qwen3-dgm-arca-predictor-00001
+```
+- El modelo se descarga por HTTP clásico, sin segfault, se carga en float32 y pasa la `startupProbe` y la `readinessProbe`.
+- La configuración de la fase 2 se mantuvo sin cambios: `--dtype=float32`, `--max_model_len=2048`, 4 CPU / 8Gi, 1 réplica, progress-deadline de 1800 s, probes. Con ella funcionó; los dos únicos ajustes necesarios fueron la imagen y la variable xet.
+
+**Validación de los parámetros elegidos** (mediciones de la fase 4, persona D):
+
+| Parámetro | Previsión (fase 2) | Medido | Conclusión |
+|---|---|---|---|
+| Memoria | ~5–6 GB, limit 8Gi | 3195Mi en reposo, pico 3329Mi | Sin `OOMKilled`. 8Gi era conservador: 4–5Gi habrían bastado. |
+| CPU | 4 núcleos | ~1.1 núcleos en inferencia (máx. 1213m), 3m en reposo | Sobredimensionado: el backend HF no paraleliza una sola generación. |
+| `--max_model_len=2048` | Acotar la caché KV | Memoria plana bajo carga | Cumple su función. |
+| `--dtype=float32` | Evitar errores de float16 en CPU | Sin errores de `Half` | Correcto. |
+| Probes / progress-deadline | Arranque de varios minutos | Ningún reinicio prematuro una vez resuelto el código | Correcto. |
+
+Rendimiento: unos 2.9 tokens/s y unos 84 s de latencia media por respuesta (secuencial). Con 2 peticiones concurrentes se atienden de una en una (TTFT ~74 s).
+
+### Resumen del recorrido de la parte B
+
+| # | Run / commit | Fallo | Causa | Arreglo |
+|---|---|---|---|---|
+| 1–2 | `fdf7b2d`, `a845cd8` | *Authenticate with Google Cloud* | Secretos de GitHub sin configurar | Dar de alta los secretos en el repo |
+| 3 | `47063625314` (intento 1) | `kubectl apply`: no existe el kind `InferenceService` | KServe no estaba instalado en el clúster | Instalar KServe (infraestructura) |
+| 4 | `47063625314` (intento 2) | `CrashLoopBackOff`, `KeyError: 'qwen3'` | Imagen del runtime v0.14.0-rc0 con transformers < 4.51 | `image: kserve/huggingfaceserver:v0.21.0` (`5dcfa74`) |
+| 5 | `5dcfa74` | Segfault en `xet_client`/`aws_lc` | El descargador hf-xet falla en el nodo | `HF_HUB_DISABLE_XET=1` (`f267e34`) |
+| ✅ | `f267e34` | — | — | `READY=True` |
+
+**Lecciones para la memoria:**
+- El paso de espera (`kubectl wait`) y el de diagnóstico en el workflow fueron clave. Sin ellos, el workflow habría salido "en verde" nada más hacer el `apply`, con el pod caído.
+- Las versiones son tan importantes como los recursos: el modelo se guardó con transformers 5.x y el runtime por defecto del clúster era de finales de 2024. Fijar la imagen en el manifiesto deja la versión explícita y versionada.
+- Distinguir `Reason: Error` de `OOMKilled` en `describe pod` evitó subir memoria sin motivo.
+- Mejoras posibles: bajar a 2 CPU / 4–5Gi, desactivar el thinking (`enable_thinking: false`) y cuantizar el modelo.
+
 <!-- Siguientes entradas: añadir debajo con fecha -->
