@@ -278,14 +278,7 @@ The CPU peak near 11:18 is the model loading at startup. During the benchmark CP
 
 ### Technical analysis
 
-- **`--dtype=float32`:** CPU kernels for float16/bfloat16 are unreliable or slow, so we use float32. The weights are published in bfloat16 (~1.2 GB) and are upcast when loaded, so they take about 2.4 GB in memory.
-- **`--max_model_len=2048`:** prompts are short, so 2048 tokens cover the prompt plus a long reasoning block and keep the KV cache small. Memory stays flat under load.
-- **Memory:** ~3.3 GiB at peak (weights plus runtime) against an 8Gi limit. There was no `OOMKilled`, and 4-5Gi would also have been enough.
-- **CPU:** 4 cores requested but only ~1.1 used. A single generation stream is mostly memory-bound and the Hugging Face backend does not parallelise it. We expect 2 cores to give the same speed, but we did not test it.
-- **Concurrency:** total throughput is 2.78 tok/s with two requests against 2.86 with one. Requests are served one at a time, so the second one waits and its TTFT grows from 1 s to ~74 s.
-- **Latency:** ~84 s for ~240 tokens at ~3 tok/s. This is fine for a demo or a batch test but too slow for interactive use, and the `<think>` block multiplies the tokens to generate.
-- **Startup:** loading the model takes minutes on CPU, hence the long startup probe and the 1800 s progress deadline.
-- **Possible improvements:** disable thinking with `enable_thinking: false`, quantise the model, and lower the CPU request.
+We went with `--dtype=float32` because float16 doesn't work on every PyTorch CPU kernel and bfloat16 is only fast if the node supports it natively. With a tiny 0.6B model, doubling the memory to ~2.4 GB is no big deal and we get compatibility and stable numbers for free. We capped `--max_model_len=2048` since our prompts are short, so there's plenty of room for the prompt plus the reasoning block and the KV cache stays small. The [memory chart](../images/monitoring-memory.png) proves it: it sits flat at ~3.3 GiB even under load, way below the 8Gi limit. We also overdid the CPU: in the [CPU chart](../images/monitoring-cpu.png) it hovers around 1.1 of the 4 cores while answering and drops to almost 0 at rest. Generating text for one request is mostly serial, so we think that 2 cores would be just as fast. Concurrency was a bit of a letdown: the CPU doesn't go up with two requests, throughput stays at ~2.8 tokens/s, and the time to first token jumps from 1 s to ~74 s because the second request just waits in line. So an answer takes ~84 s (~240 tokens at ~3 tokens/s), fine for a demo but nobody wants to chat like that, especially as the `<think>` block makes the model write way more than needed. On the bright side, startup was quicker than we feared: `READY=True` in 4m46s ([workflow run](../images/workflow-successful.png)), far below the 15 min probe. As future work we'd turn off thinking, quantise the model and add replicas instead of cores.
 
 # License
 
