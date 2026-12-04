@@ -61,9 +61,9 @@ Container `kserve-container` in namespace `kserve-test`, time zone UTC+1. Infere
 11:47 (sequential phase 11:19-11:33, concurrent phase 11:33-11:47). Before the benchmark the pod only
 loaded the model and then stayed idle.
 
-![CPU usage](docs/img/monitoring_cpu.png)
+![CPU usage](images/monitoring-cpu.png)
 
-![Memory usage](docs/img/monitoring_memory.png)
+![Memory usage](images/monitoring-memory.png)
 
 CPU settles around 1.0-1.3 cores during the whole benchmark (the peak near 11:18 is the model loading at
 startup) and falls to almost zero as soon as it ends. Memory jumps to ~3 GiB when the model is loaded and

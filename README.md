@@ -131,6 +131,117 @@ download path.
 After applying these changes, the model download and initialization completed successfully, allowing the KServe deployment workflow to finish:
 ![GKE deployment](images/workflow-successful.png)
 
+## Phase 4: Validation and Benchmarking
+
+To validate the deployment we ran it on a GKE Autopilot cluster of our own (same manifest, CPU only, one replica) and measured it with the scripts in `scripts/`. The results are in `docs/benchmark_results.json`.
+
+### Deployment check
+
+```bash
+kubectl get isvc -n kserve-test
+```
+
+```text
+NAME             URL                                                        READY   PREV   LATEST   PREVROLLEDOUTREVISION   LATESTREADYREVISION              AGE
+qwen3-dgm-arca   http://qwen3-dgm-arca.kserve-test.35.239.43.242.sslip.io   True           100                              qwen3-dgm-arca-predictor-00001   67m
+```
+
+`READY True` means the model downloaded, loaded and passed the readiness probe.
+
+### Inference test
+
+```bash
+INFERENCE_URL=http://${INGRESS_HOST} SERVICE_HOSTNAME=${SERVICE_HOSTNAME} bash scripts/curl_test.sh
+```
+
+The script sends one request to the OpenAI-compatible endpoint. In KServe the route is `/openai/v1/chat/completions` (not `/v1/chat/completions`), and the request goes to the Istio ingress IP with the service hostname in the `Host` header. The prompt is the dose-by-weight problem from `scripts/prompts.json`: a 70 kg patient prescribed 10 mg/kg, with a vial of 500 mg in 5 mL. Response (shortened to the relevant fields, `max_tokens=256`, 43 s):
+
+```json
+{
+  "model": "qwen3-dgm-arca",
+  "choices": [{
+    "message": {
+      "role": "assistant",
+      "content": "<think>\nVale, voy a resolverlo paso a paso. Primero, el paciente pesa 70 kg y se necesita 10 mg por kilogramo. Entonces, calculo la dosis total multiplicando 10 mg/kg por 70 kg. Eso me da 700 mg. \n\nAhora, la ampolla tiene 500 mg en 5 mL. [...] 700 mg sería (700/500) * 5 mL. Calculo eso y obtengo 7 mL. [...] Por lo tanto, se debe administrar 700 mg y cargar 7"
+    },
+    "finish_reason": "length"
+  }],
+  "usage": {"prompt_tokens": 66, "completion_tokens": 256, "total_tokens": 322}
+}
+```
+
+The model answers in Spanish, reasons inside `<think>` and reaches the right result (700 mg and 7 mL), which is the behaviour learned in fine-tuning. This answer was cut by the 256-token limit (`finish_reason: length`). With `max_tokens=512`, as in the benchmark below, the reasoning ends and the model gives the final answer:
+
+```text
+La dosis a administrar es **700 mg** y la cantidad de **7 mL**.
+```
+
+The infusion rate (125 mL/h) and dilution (10 mg/mL) prompts were also answered correctly. The full responses are in `docs/benchmark_results.json`.
+
+### Benchmark
+
+```bash
+python3 scripts/benchmark.py --url <URL> --host <HOSTNAME> --model qwen3-dgm-arca \
+  --runs 2 --concurrency 2 --max-tokens 512
+```
+
+The script sends the five prompts of `scripts/prompts.json` (dose by weight, infusion rate, dilution, drip rate and one conceptual question), twice each, with streaming enabled, and reports the total latency, the time to first token (TTFT) and the tokens per second. It runs one sequential phase and one concurrent phase (two requests at a time), with ten requests per phase:
+
+| Phase | Mean latency (s) | Max latency (s) | TTFT (s) | Tokens/s per request | Tokens/s total |
+|---|---|---|---|---|---|
+| Sequential | 84.3 | 106.4 | 1.0 | 2.89 | 2.86 |
+| Concurrent (x2) | 155.3 | 204.0 | 73.7 | 2.77 | 2.78 |
+
+The server did not return `usage` in the stream, so the token counts are the number of streamed chunks and are approximate. The drip-rate and conceptual prompts sometimes reached the 512-token limit because the `<think>` block started looping.
+
+### Resource usage
+
+Measured with `kubectl top pod --containers`, sampled every ~11 s during the whole run, and in a Google Cloud Monitoring dashboard (container `kserve-container`). The benchmark ran from 11:19 to 11:47 (UTC+1): sequential until 11:33, then concurrent.
+
+```bash
+kubectl top pod -n kserve-test --containers
+```
+
+Idle (model loaded, no traffic):
+
+```text
+POD                                                          NAME               CPU(cores)   MEMORY(bytes)
+qwen3-dgm-arca-predictor-00001-deployment-6856945c4f-gwh79   kserve-container   3m           3195Mi
+qwen3-dgm-arca-predictor-00001-deployment-6856945c4f-gwh79   queue-proxy        1m           10Mi
+```
+
+During inference (sequential phase):
+
+```text
+POD                                                          NAME               CPU(cores)   MEMORY(bytes)
+qwen3-dgm-arca-predictor-00001-deployment-6856945c4f-gwh79   kserve-container   1141m        3257Mi
+qwen3-dgm-arca-predictor-00001-deployment-6856945c4f-gwh79   queue-proxy        2m           11Mi
+```
+
+The highest samples were 1213m of CPU and 3329Mi of memory.
+
+| State | CPU | Memory |
+|---|---|---|
+| Idle | 3m | ~3.1 GiB (3195Mi) |
+| Benchmark | ~1.1 cores (max 1.2) | ~3.2-3.3 GiB (peak 3329Mi) |
+| Request / limit | 4 CPU | 8Gi |
+
+![CPU usage](images/monitoring-cpu.png)
+![Memory usage](images/monitoring-memory.png)
+
+The CPU peak near 11:18 is the model loading at startup. During the benchmark CPU stays around 1.0-1.3 cores and memory is flat at ~3.2 GiB.
+
+### Technical analysis
+
+- **`--dtype=float32`:** CPU kernels for float16/bfloat16 are unreliable or slow, so we use float32. The weights are published in bfloat16 (~1.2 GB) and are upcast when loaded, so they take about 2.4 GB in memory.
+- **`--max_model_len=2048`:** prompts are short, so 2048 tokens cover the prompt plus a long reasoning block and keep the KV cache small. Memory stays flat under load.
+- **Memory:** ~3.3 GiB at peak (weights plus runtime) against an 8Gi limit. There was no `OOMKilled`, and 4-5Gi would also have been enough.
+- **CPU:** 4 cores requested but only ~1.1 used. A single generation stream is mostly memory-bound and the Hugging Face backend does not parallelise it. We expect 2 cores to give the same speed, but we did not test it.
+- **Concurrency:** total throughput is 2.78 tok/s with two requests against 2.86 with one. Requests are served one at a time, so the second one waits and its TTFT grows from 1 s to ~74 s.
+- **Latency:** ~84 s for ~240 tokens at ~3 tok/s. This is fine for a demo or a batch test but too slow for interactive use, and the `<think>` block multiplies the tokens to generate.
+- **Startup:** loading the model takes minutes on CPU, hence the long startup probe and the 1800 s progress deadline.
+- **Possible improvements:** disable thinking with `enable_thinking: false`, quantise the model, and lower the CPU request.
+
 # License
 
 This project is licensed under the MIT License. See the [MIT License](https://opensource.org/licenses/MIT).
